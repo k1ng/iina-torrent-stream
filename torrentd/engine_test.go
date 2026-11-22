@@ -414,8 +414,8 @@ func TestRunWarmReader_AppliesRegionSizedReadahead(t *testing.T) {
 	if got := fr.readaheadCalls[0]; got != int64(tailWarm) {
 		t.Errorf("SetReadahead = %d, want region.length=%d (not engine-wide %d)", got, tailWarm, engineWide)
 	}
-	if fr.responsiveCalls != 1 {
-		t.Errorf("SetResponsive calls = %d, want 1", fr.responsiveCalls)
+	if fr.responsiveCalls != 0 {
+		t.Errorf("warm reader must wait for verified pieces, got %d SetResponsive calls", fr.responsiveCalls)
 	}
 	if !fr.closed {
 		t.Error("reader was not closed")

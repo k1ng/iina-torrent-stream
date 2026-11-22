@@ -77,11 +77,6 @@ const (
 	// when retrying RemoveAll after the anacrolix file pool races with cleanup.
 	purgeRetryInterval = 200 * time.Millisecond
 	purgeMaxAttempts   = 5
-	// prewarmPollInterval / prewarmPollTimeout govern the busy-wait after the
-	// final piece passes hash verification, while anacrolix renames the
-	// "<file>.part" scratch file to its final name.
-	prewarmPollInterval = 50 * time.Millisecond
-	prewarmPollTimeout  = 3 * time.Second
 	// shutdownTimeout bounds the http.Server graceful shutdown wait.
 	shutdownTimeout = 5 * time.Second
 
@@ -141,19 +136,15 @@ type Engine struct {
 	// with recovery rebuilds. A torrent added after a rebuild snapshot must never
 	// be left attached to the client that is about to be closed.
 	clientMu sync.RWMutex
-	// storage is held so Close can shut down the piece-completion DB and so
-	// recreateClient can hand the same storage to the rebuilt client (which
-	// keeps every already-downloaded piece). The torrent client does not
-	// close its default storage on its own.
-	storage storage.ClientImplCloser
+	// The replacement client reuses the same verified pieces after network recovery.
+	storage       *pieceCache
+	subtitleMu    sync.Mutex
+	subtitleBytes int64
 	// seed is captured here so recreateClient can rebuild the client config
 	// without the caller having to plumb the flag through again.
 	seed bool
 
-	// cacheDir is the on-disk root anacrolix writes torrent files to. We use it
-	// to construct absolute paths for callers that want to read a torrent file
-	// directly from disk (subtitle pre-warm — IINA's subtitle loader requires a
-	// local file path with a recognised extension).
+	// Scratch directory shared by the piece store and local subtitle exports.
 	cacheDir string
 
 	// readahead is the look-ahead window size applied to every streaming
@@ -288,7 +279,7 @@ func (e *Engine) startWorker(fn func()) bool {
 // buildTorrentClient is the single source of truth for the torrent client
 // configuration — used both for the engine's initial client and for the
 // recoveryLoop's rebuild. cacheDir is the DataDir; store is the storage
-// implementation that owns the on-disk piece layout and BoltDB completion
+// implementation that owns the on-disk piece layout and completion
 // records (shared across rebuilds so already-downloaded pieces survive).
 func buildTorrentClient(cacheDir string, store storage.ClientImplCloser, seed bool) (*torrent.Client, error) {
 	cfg := torrent.NewDefaultClientConfig()
@@ -321,14 +312,12 @@ func buildTorrentClient(cacheDir string, store storage.ClientImplCloser, seed bo
 	return client, nil
 }
 
-// Close shuts the torrent client and the underlying piece-completion DB down.
+// Close shuts the torrent client and waits for the storage workers.
 // Engine goroutines (sampleLoop, gcLoop, recoveryLoop, completeMetadata
 // workers) are signalled via e.done and then waited on before the client is
 // closed — calling client.Close while sampleLoop is still inside t.Stats(),
 // or while a completeMetadata worker is inside t.AddTrackers, races on
-// anacrolix internals. Closing the storage explicitly is what releases the
-// BoltDB writer on the completion DB — torrent.Client.Close does not close
-// the default storage.
+// anacrolix internals.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
 		// Wait for any Add/rebuild currently binding handles to finish, then
@@ -360,6 +349,9 @@ func (e *Engine) Close() {
 // attaches public trackers, and on timeout drops the torrent. Callers learn
 // when metadata is ready by polling /torrents/{ih} for a non-empty file list.
 func (e *Engine) Add(ctx context.Context, source string) (*managedTorrent, error) {
+	if err := checkDiskReserve(e.cacheDir); err != nil {
+		return nil, err
+	}
 	source = strings.TrimSpace(source)
 	lowerSource := strings.ToLower(source)
 	var (
@@ -533,9 +525,7 @@ func (e *Engine) touch(ih string) {
 // memory leak on long sessions.
 //
 // Dropped torrents stop downloading, close all peer connections, and stop
-// announcing to trackers. Files on disk and BoltDB piece-completion records
-// are NOT touched — those are owned by the engine-wide cache purge on
-// daemon shutdown. So evicting and re-adding the same torrent later in the
+// announcing to trackers. Verified pieces remain eligible for reuse until the cache evicts them. So evicting and re-adding the same torrent later in the
 // session is safe and fast (anacrolix re-uses the already-downloaded pieces).
 func (e *Engine) gcLoop() {
 	ticker := time.NewTicker(torrentGCInterval)
@@ -697,7 +687,6 @@ func (e *Engine) Stream(w http.ResponseWriter, r *http.Request, ih string, idx i
 
 	reader := f.NewReader()
 	defer reader.Close()
-	reader.SetResponsive()
 
 	// Register the reader under e.mu so the append is consistent with
 	// gcLoop's len(mt.readers) read and /debug/memstats' sum.
@@ -787,16 +776,8 @@ func (e *Engine) Play(ctx context.Context, source string) (*managedTorrent, int,
 	return mt, idx, nil
 }
 
-// Prewarm reads a torrent file to completion so anacrolix promotes its
-// ".part" scratch file to its final on-disk name, then returns that absolute
-// path. Used for small ancillary files (subtitles) that the player needs as
-// real local files rather than HTTP streams — IINA's subtitle loader rejects
-// HTTP URLs with "Unsupported external subtitles".
-//
-// Reading is intentionally done WITHOUT registering the reader in
-// mt.readers — Prewarm reads the file to completion via io.Copy on its own
-// schedule, so it should not be visible to anything that iterates
-// mt.readers (currently only gcLoop and /debug/memstats).
+// Prewarm exports a subtitle to a private local file for IINA. Pieces and
+// exports have separate budgets so a subtitle cannot bypass the cache limit.
 func (e *Engine) Prewarm(ctx context.Context, ih string, idx int) (string, error) {
 	mt := e.get(ih)
 	if mt == nil {
@@ -808,38 +789,41 @@ func (e *Engine) Prewarm(ctx context.Context, ih string, idx int) (string, error
 		return "", fmt.Errorf("file index out of range")
 	}
 	f := files[idx]
-
+	if !isSubtitleFile(f.DisplayPath()) {
+		return "", fmt.Errorf("expected subtitle")
+	}
+	path := filepath.Join(e.cacheDir, fmt.Sprintf("%s-%d%s", ih, idx, filepath.Ext(f.DisplayPath())))
+	e.subtitleMu.Lock()
+	defer e.subtitleMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+	cost := max(int64(4096), (f.Length()+4095)&^int64(4095))
+	if f.Length() > subtitleBudget || cost > subtitleBudget-e.subtitleBytes {
+		return "", fmt.Errorf("subtitle cache limit exceeded")
+	}
+	tmp, err := os.CreateTemp(e.cacheDir, "subtitle-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
 	r := f.NewReader()
 	defer r.Close()
-	r.SetResponsive()
-	r.SetReadahead(e.readahead)
-
-	cr := &contextReader{ctx: ctx, r: r}
-	if _, err := io.Copy(io.Discard, cr); err != nil {
-		return "", fmt.Errorf("prewarm read: %w", err)
+	n, copyErr := io.CopyN(tmp, &contextReader{ctx: ctx, r: r}, f.Length())
+	if err := tmp.Close(); err != nil {
+		return "", err
 	}
-
-	// f.Path() already includes the torrent's root directory name (for
-	// multi-file torrents it returns "<TorrentName>/<filepath>"); joining
-	// with cacheDir gives the absolute on-disk path anacrolix writes to.
-	finalPath := filepath.Join(e.cacheDir, f.Path())
-
-	// After the final piece passes hash verification, anacrolix renames
-	// "<final>.part" → "<final>" asynchronously. Poll briefly for that.
-	deadline := time.Now().Add(prewarmPollTimeout)
-	for {
-		if _, err := os.Stat(finalPath); err == nil {
-			return finalPath, nil
-		}
-		if time.Now().After(deadline) {
-			return "", fmt.Errorf("file did not appear at %s within timeout", finalPath)
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(prewarmPollInterval):
-		}
+	if copyErr != nil || n != f.Length() {
+		return "", fmt.Errorf("incomplete subtitle (%d bytes): %w", n, copyErr)
 	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return "", err
+	}
+	e.subtitleBytes += cost
+	return path, nil
 }
 
 // warmRegion describes a contiguous byte range of a file to prewarm in the
@@ -894,7 +878,6 @@ func (e *Engine) runWarmReader(
 	ctx context.Context,
 ) {
 	defer tr.Close()
-	tr.SetResponsive()
 	e.mu.Lock()
 	mt.readers = append(mt.readers, managedReader{reader: tr, readahead: region.length})
 	// Cap readahead at the region length. The full engine-wide readahead
@@ -1130,6 +1113,18 @@ func (e *Engine) sampleLoop() {
 		case <-e.done:
 			return
 		case <-ticker.C:
+			e.clientMu.RLock()
+			e.mu.Lock()
+			for k := range e.storage.takeEvictions() {
+				if mt := e.torrents[k.hash.HexString()]; mt != nil {
+					t := mt.t.Load()
+					if t.Info() != nil && k.index < t.NumPieces() {
+						t.Piece(k.index).UpdateCompletion()
+					}
+				}
+			}
+			e.mu.Unlock()
+			e.clientMu.RUnlock()
 			e.mu.Lock()
 			snapshot := make([]*managedTorrent, 0, len(e.torrents))
 			for _, mt := range e.torrents {
@@ -1551,7 +1546,7 @@ func (e *Engine) recoveryLoop() {
 
 // recreateClient builds a replacement torrent.Client against the same storage
 // before tearing down the current generation (so a build failure leaves the
-// working client intact, while already-downloaded pieces and BoltDB
+// working client intact, while resident pieces and their
 // piece-completion survive). Every still-tracked managedTorrent is re-added
 // to the new client by infohash; its metainfo (when info bytes are present)
 // is re-supplied so the new torrent has the file list immediately.

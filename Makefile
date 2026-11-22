@@ -1,5 +1,5 @@
 # This fork builds only from pinned source dependencies, without release downloads.
-VERSION := 0.1.3-k1ng.1
+VERSION := 0.1.3-k1ng.2
 GO_TOOLCHAIN := go1.27.4
 GO := env GOTOOLCHAIN=$(GO_TOOLCHAIN) CGO_ENABLED=0 go
 GO_LDFLAGS := -s -w -X main.version=$(VERSION)

@@ -9,8 +9,8 @@
 import {
   ensureRunning,
   addTorrent,
-  heartbeat,
   playURL,
+  readDaemonState,
   getStatus,
 } from "./daemon";
 import type { TorrentStatus } from "./daemon";
@@ -234,77 +234,19 @@ function startProgressPolling(
   void tick();
 }
 
-/**
- * Defence in depth against leftover bytes in the daemon's cache directory.
- * The daemon already purges its cache on exit, but in case that ever fails
- * (a crash, a kill, a race with anacrolix's shared file pool…) this catches
- * it: when no daemon is alive, any cache content is stale and safe to remove
- * with a recursive shell delete.
- *
- * Interlock against a LIVE daemon — including one mid-startup that has
- * already created the cache directory but not yet published its port — by
- * checking BOTH the lock file (created right after the lock is acquired,
- * before any cache work) AND the state file (written once the HTTP server
- * is listening). Looking at the state file alone leaves a multi-hundred-ms
- * window in NewEngine/net.Listen where the sweep would rm -rf the freshly
- * created cache of a perfectly healthy daemon.
- */
+// The daemon purges orphaned files under its singleton lock on startup.
+// Avoid probing /health here: a health request extends the idle timer.
 async function sweepOrphanedCache(): Promise<void> {
   try {
-    if (
-      file.exists("@data/torrentd.json") ||
-      file.exists("@data/torrentd.lock")
-    )
-      return;
-    const cacheDir = utils.resolvePath("@tmp/torrent-cache");
-    // Defence in depth: if utils.resolvePath ever returns something other
-    // than the expected sandbox tmp path we DO NOT pass it to rm -rf.
-    // An empty / very short / root-adjacent path here would be catastrophic.
-    // Real IINA sandbox paths look like
-    // "/Users/<u>/Library/Containers/.../tmp/.../torrent-cache" — well over
-    // 30 chars and always ending in /torrent-cache.
-    if (
-      !cacheDir ||
-      cacheDir.length < 30 ||
-      cacheDir === "/" ||
-      !cacheDir.endsWith("/torrent-cache")
-    ) {
-      diag(`sweepOrphanedCache: refusing suspicious path: ${cacheDir}`);
-      return;
+    if (!file.exists("@tmp/torrent-cache")) return;
+    const pid = readDaemonState()?.pid;
+    if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0) {
+      const probe = await utils.exec("/bin/kill", ["-0", String(pid)]);
+      if (probe.status === 0) return;
     }
-    const res = await utils.exec("/bin/rm", ["-rf", cacheDir]);
-    if (res.status !== 0) {
-      diag(
-        `sweepOrphanedCache: rm exit=${res.status} stderr=${res.stderr.trim()}`,
-      );
-    }
+    await ensureRunning();
   } catch (e) {
     diag(`sweepOrphanedCache failed: ${errorMessage(e)}`);
-  }
-}
-
-/**
- * Holds a running daemon alive for the lifetime of the IINA process — even
- * when no player windows are open — so closing and re-opening a player window
- * resumes the same torrent without re-downloading. The global entry is loaded
- * once per IINA launch and torn down with IINA itself, so heartbeats stop
- * exactly when IINA quits; the daemon then idles out (idleTimeout, 30s) and
- * purges its cache as it always did. Reads the port from the state file
- * rather than caching it, so a daemon that died and came back on a different
- * port is picked up automatically.
- */
-async function keepDaemonAlive(): Promise<void> {
-  try {
-    if (!file.exists("@data/torrentd.json")) return;
-    const text = file.read("@data/torrentd.json");
-    if (!text) return;
-    const state = JSON.parse(text) as { port?: number };
-    if (typeof state.port === "number" && state.port > 0) {
-      await heartbeat(state.port);
-    }
-  } catch {
-    // Non-fatal: a missing or unreadable state file means there is no daemon
-    // to keep alive right now; the next tick will retry.
   }
 }
 
@@ -563,7 +505,6 @@ global.onMessage("ts-progress-close", (data) => {
 // Sweep any orphaned cache from a daemon that exited without cleaning up.
 // Runs at startup and once a minute thereafter so the cache never lingers
 // for more than ~60s after the daemon dies.
-void sweepOrphanedCache();
 setInterval(() => void sweepOrphanedCache(), 60_000);
 // Start the daemon eagerly so the main entry's on_load can use the /play URL
 // from the very first torrent — without this, the first magnet opened from
@@ -573,8 +514,4 @@ setInterval(() => void sweepOrphanedCache(), 60_000);
 void ensureRunning().catch((e) =>
   diag(`eager ensureRunning failed: ${errorMessage(e)}`),
 );
-// Keep the daemon alive for the lifetime of the IINA process. Daemon's
-// idleTimeout is 30s, so anything well under that works; 10s gives plenty
-// of slack against a momentarily-blocked event loop.
-setInterval(() => void keepDaemonAlive(), 10_000);
 diag("global.ts entry loaded");

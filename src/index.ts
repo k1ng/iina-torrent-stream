@@ -487,6 +487,8 @@ mpv.addHook("on_load", 10, (next) => {
   // window even when no torrent was involved.
   if (isTorrentSource(source) || DAEMON_URL_RE.test(source)) {
     applyTorrentMpvBuffers();
+  } else if (active) {
+    stopTracking();
   }
 
   if (isTorrentSource(source)) {
