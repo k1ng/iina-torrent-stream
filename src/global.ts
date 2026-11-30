@@ -22,7 +22,7 @@ import {
   validEntry,
   type WatchEntry,
 } from "./history";
-import { fileBaseName } from "./torrent";
+import { fileBaseName, videoFiles } from "./torrent";
 import { diag, resetDiagLog } from "./log";
 import { errorMessage, onPluginQueue } from "./util";
 
@@ -384,8 +384,8 @@ async function resolveAndOpen(source: string): Promise<void> {
   // moment instead of closing the moment metadata arrives.
 }
 
-// Resolve the original source before opening a saved file. A series can
-// then start at the selected episode even when episode one has no peers.
+// Resolve the saved file against the original source and the same filtered
+// video order that /play writes to its M3U playlist.
 async function resumeBookmark(entry: WatchEntry): Promise<void> {
   const progressId = newProgressId();
   onPluginQueue(() => showProgress(progressId, entry.source));
@@ -396,12 +396,20 @@ async function resumeBookmark(entry: WatchEntry): Promise<void> {
     if (info.infohash !== entry.infohash || !target) {
       throw new Error("This source no longer contains the saved video.");
     }
-    const url = streamURL(
-      port,
-      info.infohash,
-      target.index,
-      fileBaseName(target.path),
-    );
+    const videos = videoFiles(info);
+    const playlistIndex =
+      videos.length > 1
+        ? videos.findIndex((f) => f.index === target.index)
+        : -1;
+    const url =
+      playlistIndex >= 0
+        ? playURL(port, entry.source)
+        : streamURL(
+            port,
+            info.infohash,
+            target.index,
+            fileBaseName(target.path),
+          );
     onPluginQueue(() => {
       startProgressPolling(progressId, port, info.infohash);
       const playerId = global.createPlayerInstance({ enablePlugins: true });
@@ -409,6 +417,7 @@ async function resumeBookmark(entry: WatchEntry): Promise<void> {
         entry,
         port,
         progressId,
+        playlistIndex,
         url,
       });
     });

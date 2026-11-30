@@ -77,8 +77,11 @@ let active: ActiveTorrent | null = null;
 let attachmentVersion = 0;
 let fileLoaded = false;
 let lastCheckpoint = "";
-let resumePlaylistIndex: number | null = null;
-let pendingStart: { url: string; seconds: number } | null = null;
+let pendingStart: {
+  entry: WatchEntry;
+  port: number;
+  playlistIndex: number;
+} | null = null;
 let heartbeatTimer: string | null = null;
 let statusTimer: string | null = null;
 let progressTimer: string | null = null;
@@ -265,7 +268,7 @@ function startTracking(
   }, STATUS_INTERVAL);
 
   // Share a clock between durable bookmarks and next-episode prewarming.
-  onTrackedFileReady();
+  saveCheckpoint();
   progressTimer = setInterval(() => {
     saveCheckpoint();
     if (multiVideo) watchProgress();
@@ -318,33 +321,6 @@ function saveCheckpoint(): void {
     updated: Date.now(),
   };
   global.postMessage("ts-bookmark", entry);
-}
-
-function onTrackedFileReady(): void {
-  const index = currentIndex();
-  if (!active || index === null) return;
-  if (resumePlaylistIndex === index) {
-    resumePlaylistIndex = null;
-    // A restored player opens the saved stream directly. Insert the other
-    // videos in torrent order without restarting the currently playing file.
-    if (active.multiVideo && mpv.getNumber("playlist-count") === 1) {
-      const videos = videoFiles(active.info);
-      for (const file of videos) {
-        if (file.index === index) continue;
-        const url = streamURL(
-          active.port,
-          active.infohash,
-          file.index,
-          fileBaseName(file.path),
-        );
-        mpv.command("loadfile", [url, "append"]);
-      }
-      // playlist-move inserts before the destination in the original list.
-      const at = videos.findIndex((file) => file.index === index);
-      if (at > 0) mpv.command("playlist-move", ["0", String(at + 1)]);
-    }
-  }
-  saveCheckpoint();
 }
 
 /** One tick of the multi-video progress watcher. Reads mpv's current file
@@ -404,7 +380,7 @@ function stopTracking(): void {
   active = null;
   attachmentVersion++;
   lastCheckpoint = "";
-  resumePlaylistIndex = null;
+  pendingStart = null;
 }
 
 /**
@@ -573,10 +549,25 @@ mpv.addHook("on_load", 10, (next) => {
   }
 
   if (pendingStart) {
-    if (source === pendingStart.url) {
-      mpv.set("file-local-options/start", String(pendingStart.seconds));
+    const { entry, port, playlistIndex } = pendingStart;
+    if (
+      playlistIndex >= 0 &&
+      source.startsWith(`http://127.0.0.1:${port}/play?`)
+    ) {
+      // Select the episode while mpv expands the M3U. IINA sees the entire
+      // season at file load, just as it does when opening the magnet.
+      mpv.set("file-local-options/playlist-start", String(playlistIndex));
+    } else {
+      if (
+        playbackIndex(source, entry.source, port, entry.infohash, -1) ===
+        entry.fileIndex
+      ) {
+        const seconds =
+          entry.duration - entry.position <= 2 ? 0 : entry.position;
+        mpv.set("file-local-options/start", String(seconds));
+      }
+      pendingStart = null;
     }
-    pendingStart = null;
   }
 
   if (isTorrentSource(source) && !DAEMON_URL_RE.test(source)) {
@@ -644,17 +635,16 @@ async function attachAfterResolve(
 
 // Register the bookmark before opening the stream, so even an immediately
 // cached file receives its file-local start time in on_load.
-global.onMessage("ts-resume", ({ entry, port, progressId, url }) => {
-  if (!validEntry(entry)) return;
-  pendingStart = {
-    url,
-    seconds: entry.duration - entry.position <= 2 ? 0 : entry.position,
-  };
-  resumePlaylistIndex = entry.fileIndex;
-  startFirstFramePoller(entry.source, progressId);
-  void attachTracking(port, entry.infohash, entry.source);
-  core.open(url);
-});
+global.onMessage(
+  "ts-resume",
+  ({ entry, port, progressId, playlistIndex, url }) => {
+    if (!validEntry(entry)) return;
+    pendingStart = { entry, port, playlistIndex };
+    startFirstFramePoller(entry.source, progressId);
+    void attachTracking(port, entry.infohash, entry.source);
+    core.open(url);
+  },
+);
 
 // Receive the torrent assignment from the global entry (menu-opened windows).
 // The global entry owns the progress HUD for this source; we are the only
@@ -706,7 +696,7 @@ event.on("iina.window-will-close", () => {
 // different encoders/qualities). For a single file it fires once.
 event.on("iina.file-loaded", () => {
   fileLoaded = true;
-  onTrackedFileReady();
+  saveCheckpoint();
   autoTuneApplied = false;
   autoTuneDemuxerBuffer();
 });
