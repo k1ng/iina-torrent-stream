@@ -45,16 +45,16 @@ global.onMessage("ts-bookmark", (entry) => {
 });
 
 function sendHistory(): void {
-  standaloneWindow.postMessage(
-    "watch-history",
-    watchHistory.map((e) => ({
+  standaloneWindow.postMessage("watch-history", {
+    historyOnly: windowMode === "history",
+    entries: watchHistory.map((e) => ({
       id: entryId(e),
       title: e.title,
       position: e.position,
       duration: e.duration,
       updated: e.updated,
     })),
-  );
+  });
 }
 
 // --- Progress window -------------------------------------------------------
@@ -91,7 +91,8 @@ function sendHistory(): void {
 // So every onMessage handler MUST be (re-)registered AFTER each loadFile,
 // not before — otherwise webview → plugin messages silently vanish because
 // no listener exists when they arrive.
-type WindowMode = "none" | "progress" | "magnet-input";
+type DialogMode = "history" | "magnet-input";
+type WindowMode = "none" | "progress" | DialogMode;
 let windowMode: WindowMode = "none";
 let progressOpen = false;
 // Push timer: while the HUD is open, re-send the current state to the
@@ -127,7 +128,7 @@ function newProgressId(): string {
  * MUST be called AFTER loadFile — see the comment on WindowMode above.
  * Idempotent for a given mode: re-registering the same handlers replaces
  * them in JavascriptMessageHub (a forEach-style registry keyed by name). */
-function registerHandlersFor(mode: "progress" | "magnet-input"): void {
+function registerHandlersFor(mode: "progress" | DialogMode): void {
   if (mode === "progress") {
     standaloneWindow.onMessage("requestUpdate", () => {
       renderVisible();
@@ -157,7 +158,7 @@ function registerHandlersFor(mode: "progress" | "magnet-input"): void {
   }
 }
 
-function switchWindowMode(mode: "progress" | "magnet-input"): void {
+function switchWindowMode(mode: "progress" | DialogMode): void {
   if (windowMode === mode) return;
   diag(`switchWindowMode: ${windowMode} -> ${mode}`);
   windowMode = mode;
@@ -180,7 +181,7 @@ function switchWindowMode(mode: "progress" | "magnet-input"): void {
     standaloneWindow.setProperty({
       resizable: false,
       hudWindow: false,
-      title: "Open Magnet Link",
+      title: mode === "history" ? "Watch History" : "Open Magnet Link",
     });
     standaloneWindow.setFrame(640, 440, null, null);
     standaloneWindow.loadFile("magnet-input.html");
@@ -481,21 +482,23 @@ async function onMagnetReady(): Promise<void> {
   // from a previously closed window would otherwise stomp on no one.
   if (!pendingMagnetResolve) return;
   sendHistory();
+  if (windowMode !== "magnet-input") return;
+  const dialog = pendingMagnetResolve;
   const prefill = await readClipboardTorrent();
   if (!prefill) return;
   // Re-check after the await: finishMagnetDialog may have run while
   // pbpaste was in flight.
-  if (pendingMagnetResolve === null) return;
-  onPluginQueue(() => standaloneWindow.postMessage("prefill", prefill));
+  onPluginQueue(() => {
+    if (windowMode === "magnet-input" && pendingMagnetResolve === dialog)
+      standaloneWindow.postMessage("prefill", prefill);
+  });
 }
 
 /** Opens the magnet-input dialog and resolves with the entered value, or
  * null if the user cancelled. Rejects no error path — the menu handler
  * just no-ops on null. */
-function showMagnetInputDialog(): Promise<MagnetChoice | null> {
-  // If a previous dialog is somehow still pending, cancel it so this one
-  // takes over cleanly. In practice this can't happen because the menu
-  // item is the only entry point and clicks are serialised.
+function showSourceDialog(mode: DialogMode): Promise<MagnetChoice | null> {
+  // Both menu items share the standalone window and its pending selection.
   if (pendingMagnetResolve) {
     const old = pendingMagnetResolve;
     pendingMagnetResolve = null;
@@ -504,8 +507,8 @@ function showMagnetInputDialog(): Promise<MagnetChoice | null> {
   return new Promise((resolve) => {
     pendingMagnetResolve = resolve;
     onPluginQueue(() => {
-      const alreadyLoaded = windowMode === "magnet-input";
-      switchWindowMode("magnet-input");
+      const alreadyLoaded = windowMode === mode;
+      switchWindowMode(mode);
       if (alreadyLoaded) sendHistory();
       standaloneWindow.open();
     });
@@ -515,9 +518,8 @@ function showMagnetInputDialog(): Promise<MagnetChoice | null> {
 // utils.chooseFile presents a native dialog and resolves asynchronously at
 // runtime, even though the IINA type definitions declare a synchronous
 // return — so its result must be awaited.
-async function openMagnetLink(): Promise<void> {
-  diag("menu: Open Magnet Link clicked");
-  const choice = await showMagnetInputDialog();
+async function openSourceDialog(mode: DialogMode): Promise<void> {
+  const choice = await showSourceDialog(mode);
   if (choice?.bookmark) await resumeBookmark(choice.bookmark);
   else if (choice) await resolveAndOpen(choice.source);
 }
@@ -532,8 +534,13 @@ async function openTorrentFile(): Promise<void> {
   if (path) await resolveAndOpen(path);
 }
 
-menu.addItem(menu.item("Open Magnet Link…", () => void openMagnetLink()));
+menu.addItem(
+  menu.item("Open Magnet Link…", () => void openSourceDialog("magnet-input")),
+);
 menu.addItem(menu.item("Open Torrent File…", () => void openTorrentFile()));
+menu.addItem(
+  menu.item("Watch History…", () => void openSourceDialog("history")),
+);
 
 // Messages from a main entry that detected a magnet/.torrent in its on_load
 // hook (Welcome screen, Recent Files, drag-drop) and bounced it here so the

@@ -42,6 +42,17 @@
           color: rgba(0, 0, 0, 0.88);
         }
       }
+      #magnet-controls {
+        display: grid;
+        gap: 10px;
+      }
+      #magnet-controls[hidden] {
+        display: none;
+      }
+      #magnet-controls[hidden] + section {
+        border: 0;
+        margin-top: 0;
+      }
       label {
         font-size: 12px;
         opacity: 0.7;
@@ -167,14 +178,16 @@
   </head>
   <body>
     <div class="root">
-      <label for="src">Paste a magnet link or torrent URL:</label>
-      <input id="src" type="text" autocomplete="off" spellcheck="false" />
-      <div class="buttons">
-        <button id="cancel">Cancel</button>
-        <button id="open" class="primary">Open</button>
+      <div id="magnet-controls" hidden>
+        <label for="src">Paste a magnet link or torrent URL:</label>
+        <input id="src" type="text" autocomplete="off" spellcheck="false" />
+        <div class="buttons">
+          <button id="cancel">Cancel</button>
+          <button id="open" class="primary">Open</button>
+        </div>
       </div>
       <section aria-labelledby="history-heading">
-        <h2 id="history-heading">Watch history</h2>
+        <h2 id="history-heading" tabindex="-1">Watch history</h2>
         <p id="empty" hidden>Films and episodes you play will appear here.</p>
         <ul id="history"></ul>
       </section>
@@ -251,7 +264,11 @@
         el.textContent = text;
         return el;
       }
-      iina.onMessage("watch-history", (entries) => {
+      iina.onMessage("watch-history", (payload) => {
+        // An already-running IINA can load the new HTML before reloading its JS plugin.
+        const entries = Array.isArray(payload) ? payload : payload.entries;
+        const historyOnly = payload.historyOnly === true;
+        document.getElementById("magnet-controls").hidden = historyOnly;
         historyList.textContent = "";
         document.getElementById("empty").hidden = entries.length > 0;
         for (const entry of entries) {
@@ -285,6 +302,14 @@
           item.appendChild(button);
           historyList.appendChild(item);
         }
+        if (historyOnly) {
+          (
+            historyList.querySelector("button") ||
+            document.getElementById("history-heading")
+          ).focus();
+        } else {
+          input.focus();
+        }
       });
 
       // The plugin reads the clipboard on its side (utils.exec pbpaste) and
@@ -300,7 +325,6 @@
       });
 
       refreshHint();
-      input.focus();
       // Signal readiness so the plugin's prefill push doesn't race against
       // the webview registering iina.onMessage.
       iina.postMessage("magnet-ready", null);
