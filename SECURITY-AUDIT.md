@@ -4,7 +4,7 @@
 
 No intentional malware, credential harvesting, hidden miner, persistence mechanism, or unrelated data-exfiltration destination was found in the reviewed first-party source. This is a bounded source review and dependency scan, not a certification of safety or proof that every dependency is benign.
 
-Use the explicitly reviewed `hardened-offline` branch and a locally built offline kit. The fork's default `master` branch remains the original snapshot until the owner chooses to merge the changes. Do not install the original release merely because this fork exists.
+The reviewed fork snapshot is commit `b8e6687`, now included in `master`. See the README for instructions to build the offline kit locally.
 
 ## Scope and evidence
 

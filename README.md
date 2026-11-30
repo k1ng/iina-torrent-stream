@@ -20,7 +20,7 @@ This does not make dependency registries unnecessary when **building**, nor remo
 Requires macOS, Node.js 22+, npm, Python 3, Go with toolchain download support, and Apple's `codesign` tool. The build selects Go **1.27.4** without changing the system Go installation.
 
 ```sh
-git clone --branch hardened-offline https://github.com/k1ng/iina-torrent-stream.git
+git clone https://github.com/k1ng/iina-torrent-stream.git
 cd iina-torrent-stream
 make package
 make test
