@@ -126,8 +126,8 @@ func main() {
 		return
 	}
 	defer func() {
-		_ = lock.Close()
 		_ = os.Remove(lockPath)
+		_ = lock.Close()
 	}()
 
 	// Tee log to a file in the data dir as well, so a record survives even when
@@ -161,7 +161,7 @@ func main() {
 	// or the host app quitting). We now hold the singleton lock, so any leftover
 	// cache is stale and safe to purge.
 	if err := os.RemoveAll(cfg.cacheDir); err != nil {
-		log.Printf("warning: could not purge stale cache: %v", err)
+		log.Fatalf("could not purge stale cache: %v", err)
 	}
 	if err := os.MkdirAll(cfg.cacheDir, 0o700); err != nil {
 		log.Fatalf("create cache dir: %v", err)
@@ -186,6 +186,7 @@ func main() {
 		log.Fatalf("generate API token: %v", err)
 	}
 	lc := newLifecycle(cfg.idleTimeout)
+	engine.storage.onWriteFailure = func(err error) { log.Printf("cache write failed, releasing stream cache: %v", err); lc.trigger() }
 	srv := newServer(engine, lc, cfg.debugEndpoints, apiToken)
 	if cfg.debugEndpoints {
 		log.Printf("debug endpoints enabled at /debug/memstats and /debug/pprof/*")
@@ -235,7 +236,7 @@ func main() {
 	case s := <-sigCh:
 		log.Printf("received signal %s, shutting down", s)
 	case <-lc.shutdown:
-		log.Printf("shutdown requested (idle timeout or /shutdown), shutting down")
+		log.Printf("shutdown requested (idle, storage failure, or /shutdown), shutting down")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

@@ -9,11 +9,20 @@
 import {
   ensureRunning,
   addTorrent,
-  heartbeat,
   playURL,
+  streamURL,
+  readDaemonState,
   getStatus,
 } from "./daemon";
 import type { TorrentStatus } from "./daemon";
+import {
+  entryId,
+  readHistory,
+  recordEntry,
+  validEntry,
+  type WatchEntry,
+} from "./history";
+import { fileBaseName, videoFiles } from "./torrent";
 import { diag, resetDiagLog } from "./log";
 import { errorMessage, onPluginQueue } from "./util";
 
@@ -24,6 +33,30 @@ const { menu, global, utils, file, standaloneWindow } = iina;
 // from the global entry (loaded once per IINA run) rather than from log.ts
 // (which is re-imported by every player window).
 resetDiagLog();
+
+// Only the global entry owns the list. Updates from independent players
+// merge here, so two windows never overwrite each other's preferences.
+let watchHistory = readHistory(iina.preferences.get("watchHistory"));
+global.onMessage("ts-bookmark", (entry) => {
+  if (!validEntry(entry)) return;
+  watchHistory = recordEntry(watchHistory, entry);
+  iina.preferences.set("watchHistory", JSON.stringify(watchHistory));
+  iina.preferences.sync();
+  updatePluginMenu();
+});
+
+function sendHistory(): void {
+  standaloneWindow.postMessage("watch-history", {
+    historyOnly: false,
+    entries: watchHistory.map((e) => ({
+      id: entryId(e),
+      title: e.title,
+      position: e.position,
+      duration: e.duration,
+      updated: e.updated,
+    })),
+  });
+}
 
 // --- Progress window -------------------------------------------------------
 //
@@ -107,6 +140,11 @@ function registerHandlersFor(mode: "progress" | "magnet-input"): void {
       );
       onMagnetSubmit(typeof value === "string" ? value : "");
     });
+    standaloneWindow.onMessage("history-open", (id) => {
+      const entry = watchHistory.find((e) => entryId(e) === id);
+      if (entry && pendingMagnetResolve)
+        finishMagnetDialog({ source: entry.source, bookmark: entry });
+    });
     standaloneWindow.onMessage("magnet-cancel", () => {
       diag("magnet-cancel received");
       onMagnetCancel();
@@ -145,7 +183,7 @@ function switchWindowMode(mode: "progress" | "magnet-input"): void {
       hudWindow: false,
       title: "Open Magnet Link",
     });
-    standaloneWindow.setFrame(640, 170, null, null);
+    standaloneWindow.setFrame(640, 440, null, null);
     standaloneWindow.loadFile("magnet-input.html");
   }
   // loadFile clears all previously registered listeners; register fresh
@@ -204,9 +242,11 @@ function hideProgress(progressId: string): void {
     if (visibleProgressId) renderVisible();
   }
   if (activeSources.size === 0 && progressOpen) {
-    standaloneWindow.close();
+    if (windowMode === "progress") {
+      standaloneWindow.close();
+      windowMode = "none";
+    }
     progressOpen = false;
-    windowMode = "none";
     stopProgressPush();
   }
 }
@@ -234,77 +274,19 @@ function startProgressPolling(
   void tick();
 }
 
-/**
- * Defence in depth against leftover bytes in the daemon's cache directory.
- * The daemon already purges its cache on exit, but in case that ever fails
- * (a crash, a kill, a race with anacrolix's shared file pool…) this catches
- * it: when no daemon is alive, any cache content is stale and safe to remove
- * with a recursive shell delete.
- *
- * Interlock against a LIVE daemon — including one mid-startup that has
- * already created the cache directory but not yet published its port — by
- * checking BOTH the lock file (created right after the lock is acquired,
- * before any cache work) AND the state file (written once the HTTP server
- * is listening). Looking at the state file alone leaves a multi-hundred-ms
- * window in NewEngine/net.Listen where the sweep would rm -rf the freshly
- * created cache of a perfectly healthy daemon.
- */
+// The daemon purges orphaned files under its singleton lock on startup.
+// Avoid probing /health here: a health request extends the idle timer.
 async function sweepOrphanedCache(): Promise<void> {
   try {
-    if (
-      file.exists("@data/torrentd.json") ||
-      file.exists("@data/torrentd.lock")
-    )
-      return;
-    const cacheDir = utils.resolvePath("@tmp/torrent-cache");
-    // Defence in depth: if utils.resolvePath ever returns something other
-    // than the expected sandbox tmp path we DO NOT pass it to rm -rf.
-    // An empty / very short / root-adjacent path here would be catastrophic.
-    // Real IINA sandbox paths look like
-    // "/Users/<u>/Library/Containers/.../tmp/.../torrent-cache" — well over
-    // 30 chars and always ending in /torrent-cache.
-    if (
-      !cacheDir ||
-      cacheDir.length < 30 ||
-      cacheDir === "/" ||
-      !cacheDir.endsWith("/torrent-cache")
-    ) {
-      diag(`sweepOrphanedCache: refusing suspicious path: ${cacheDir}`);
-      return;
+    if (!file.exists("@tmp/torrent-cache")) return;
+    const pid = readDaemonState()?.pid;
+    if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0) {
+      const probe = await utils.exec("/bin/kill", ["-0", String(pid)]);
+      if (probe.status === 0) return;
     }
-    const res = await utils.exec("/bin/rm", ["-rf", cacheDir]);
-    if (res.status !== 0) {
-      diag(
-        `sweepOrphanedCache: rm exit=${res.status} stderr=${res.stderr.trim()}`,
-      );
-    }
+    await ensureRunning();
   } catch (e) {
     diag(`sweepOrphanedCache failed: ${errorMessage(e)}`);
-  }
-}
-
-/**
- * Holds a running daemon alive for the lifetime of the IINA process — even
- * when no player windows are open — so closing and re-opening a player window
- * resumes the same torrent without re-downloading. The global entry is loaded
- * once per IINA launch and torn down with IINA itself, so heartbeats stop
- * exactly when IINA quits; the daemon then idles out (idleTimeout, 30s) and
- * purges its cache as it always did. Reads the port from the state file
- * rather than caching it, so a daemon that died and came back on a different
- * port is picked up automatically.
- */
-async function keepDaemonAlive(): Promise<void> {
-  try {
-    if (!file.exists("@data/torrentd.json")) return;
-    const text = file.read("@data/torrentd.json");
-    if (!text) return;
-    const state = JSON.parse(text) as { port?: number };
-    if (typeof state.port === "number" && state.port > 0) {
-      await heartbeat(state.port);
-    }
-  } catch {
-    // Non-fatal: a missing or unreadable state file means there is no daemon
-    // to keep alive right now; the next tick will retry.
   }
 }
 
@@ -402,6 +384,51 @@ async function resolveAndOpen(source: string): Promise<void> {
   // moment instead of closing the moment metadata arrives.
 }
 
+// Resolve the saved file against the original source and the same filtered
+// video order that /play writes to its M3U playlist.
+async function resumeBookmark(entry: WatchEntry): Promise<void> {
+  const progressId = newProgressId();
+  onPluginQueue(() => showProgress(progressId, entry.source));
+  try {
+    const port = await ensureRunning();
+    const info = await addTorrent(port, entry.source);
+    const target = info.files.find((f) => f.index === entry.fileIndex);
+    if (info.infohash !== entry.infohash || !target) {
+      throw new Error("This source no longer contains the saved video.");
+    }
+    const videos = videoFiles(info);
+    const playlistIndex =
+      videos.length > 1
+        ? videos.findIndex((f) => f.index === target.index)
+        : -1;
+    const url =
+      playlistIndex >= 0
+        ? playURL(port, entry.source)
+        : streamURL(
+            port,
+            info.infohash,
+            target.index,
+            fileBaseName(target.path),
+          );
+    onPluginQueue(() => {
+      startProgressPolling(progressId, port, info.infohash);
+      const playerId = global.createPlayerInstance({ enablePlugins: true });
+      global.postMessage(playerId, "ts-resume", {
+        entry,
+        port,
+        progressId,
+        playlistIndex,
+        url,
+      });
+    });
+  } catch (e) {
+    onPluginQueue(() => {
+      hideProgress(progressId);
+      utils.ask("Could not reopen this video: " + errorMessage(e));
+    });
+  }
+}
+
 // --- Magnet input dialog ----------------------------------------------------
 //
 // Replaces IINA's built-in utils.prompt for the "Open Magnet Link…" menu.
@@ -413,9 +440,10 @@ async function resolveAndOpen(source: string): Promise<void> {
 // Only one dialog can be in flight at a time (standaloneWindow is a
 // singleton). pendingMagnetResolve is non-null exactly while one is open.
 
-let pendingMagnetResolve: ((value: string | null) => void) | null = null;
+type MagnetChoice = { source: string; bookmark?: WatchEntry };
+let pendingMagnetResolve: ((value: MagnetChoice | null) => void) | null = null;
 
-function finishMagnetDialog(value: string | null): void {
+function finishMagnetDialog(value: MagnetChoice | null): void {
   if (!pendingMagnetResolve) {
     diag("finishMagnetDialog: no pending resolver, ignoring");
     return;
@@ -423,7 +451,7 @@ function finishMagnetDialog(value: string | null): void {
   const resolve = pendingMagnetResolve;
   pendingMagnetResolve = null;
   diag(
-    `finishMagnetDialog: resolving with ${value === null ? "<null>" : `value len=${value.length}`}`,
+    `finishMagnetDialog: resolving with ${value === null ? "<null>" : `source len=${value.source.length}`}`,
   );
   onPluginQueue(() => {
     standaloneWindow.close();
@@ -433,7 +461,7 @@ function finishMagnetDialog(value: string | null): void {
 }
 
 function onMagnetSubmit(value: string): void {
-  finishMagnetDialog(value.trim() || null);
+  finishMagnetDialog(value.trim() ? { source: value.trim() } : null);
 }
 
 function onMagnetCancel(): void {
@@ -462,21 +490,23 @@ async function onMagnetReady(): Promise<void> {
   // Only push prefill if a dialog is actually waiting — a stray "ready"
   // from a previously closed window would otherwise stomp on no one.
   if (!pendingMagnetResolve) return;
+  sendHistory();
+  if (windowMode !== "magnet-input") return;
+  const dialog = pendingMagnetResolve;
   const prefill = await readClipboardTorrent();
   if (!prefill) return;
   // Re-check after the await: finishMagnetDialog may have run while
   // pbpaste was in flight.
-  if (pendingMagnetResolve === null) return;
-  onPluginQueue(() => standaloneWindow.postMessage("prefill", prefill));
+  onPluginQueue(() => {
+    if (windowMode === "magnet-input" && pendingMagnetResolve === dialog)
+      standaloneWindow.postMessage("prefill", prefill);
+  });
 }
 
 /** Opens the magnet-input dialog and resolves with the entered value, or
  * null if the user cancelled. Rejects no error path — the menu handler
  * just no-ops on null. */
-function showMagnetInputDialog(): Promise<string | null> {
-  // If a previous dialog is somehow still pending, cancel it so this one
-  // takes over cleanly. In practice this can't happen because the menu
-  // item is the only entry point and clicks are serialised.
+function showMagnetInputDialog(): Promise<MagnetChoice | null> {
   if (pendingMagnetResolve) {
     const old = pendingMagnetResolve;
     pendingMagnetResolve = null;
@@ -485,7 +515,9 @@ function showMagnetInputDialog(): Promise<string | null> {
   return new Promise((resolve) => {
     pendingMagnetResolve = resolve;
     onPluginQueue(() => {
+      const alreadyLoaded = windowMode === "magnet-input";
       switchWindowMode("magnet-input");
+      if (alreadyLoaded) sendHistory();
       standaloneWindow.open();
     });
   });
@@ -495,12 +527,9 @@ function showMagnetInputDialog(): Promise<string | null> {
 // runtime, even though the IINA type definitions declare a synchronous
 // return — so its result must be awaited.
 async function openMagnetLink(): Promise<void> {
-  diag("menu: Open Magnet Link clicked");
-  const source = await showMagnetInputDialog();
-  diag(
-    `openMagnetLink: dialog resolved with ${source ? `source len=${source.length}` : "<null/empty>"}`,
-  );
-  if (source) await resolveAndOpen(source);
+  const choice = await showMagnetInputDialog();
+  if (choice?.bookmark) await resumeBookmark(choice.bookmark);
+  else if (choice) await resolveAndOpen(choice.source);
 }
 
 async function openTorrentFile(): Promise<void> {
@@ -513,8 +542,59 @@ async function openTorrentFile(): Promise<void> {
   if (path) await resolveAndOpen(path);
 }
 
-menu.addItem(menu.item("Open Magnet Link…", () => void openMagnetLink()));
-menu.addItem(menu.item("Open Torrent File…", () => void openTorrentFile()));
+// IINA snapshots the item tree when Plugin opens. Leave an open native menu
+// alone and rebuild its definitions for the next opening only when rows change.
+let lastMenuState = "";
+const resumeActions = new Map<string, () => void>();
+
+function updatePluginMenu(): void {
+  const rows = watchHistory.map((entry) => {
+    const minutes = Math.floor(entry.position / 60);
+    const progress =
+      entry.duration - entry.position <= 2
+        ? "Finished"
+        : minutes > 0
+          ? minutes + " min"
+          : entry.position > 0
+            ? "<1 min"
+            : "";
+    return {
+      id: entryId(entry),
+      label: [entry.title, progress].filter(Boolean).join("  ·  "),
+    };
+  });
+  const state = JSON.stringify(rows);
+  if (state === lastMenuState) return;
+  lastMenuState = state;
+  menu.removeAllItems();
+  menu.addItem(menu.item("Open Magnet Link…", () => void openMagnetLink()));
+  menu.addItem(menu.item("Open Torrent File…", () => void openTorrentFile()));
+  const history = menu.item("Watch History");
+  if (!rows.length) {
+    history.addSubMenuItem(
+      menu.item("No watch history yet", undefined, { enabled: false }),
+    );
+  }
+  // Keep callbacks alive across menu rebuilds. A selection from an older
+  // snapshot must resolve its file ID and use the latest saved position.
+  const ids = new Set(rows.map((row) => row.id));
+  for (const id of resumeActions.keys()) {
+    if (!ids.has(id)) resumeActions.delete(id);
+  }
+  for (const { id, label } of rows) {
+    let resume = resumeActions.get(id);
+    if (!resume) {
+      resume = () => {
+        const entry = watchHistory.find((e) => entryId(e) === id);
+        if (entry) void resumeBookmark(entry);
+      };
+      resumeActions.set(id, resume);
+    }
+    history.addSubMenuItem(menu.item(label, resume));
+  }
+  menu.addItem(history);
+}
+updatePluginMenu();
 
 // Messages from a main entry that detected a magnet/.torrent in its on_load
 // hook (Welcome screen, Recent Files, drag-drop) and bounced it here so the
@@ -563,7 +643,6 @@ global.onMessage("ts-progress-close", (data) => {
 // Sweep any orphaned cache from a daemon that exited without cleaning up.
 // Runs at startup and once a minute thereafter so the cache never lingers
 // for more than ~60s after the daemon dies.
-void sweepOrphanedCache();
 setInterval(() => void sweepOrphanedCache(), 60_000);
 // Start the daemon eagerly so the main entry's on_load can use the /play URL
 // from the very first torrent — without this, the first magnet opened from
@@ -573,8 +652,4 @@ setInterval(() => void sweepOrphanedCache(), 60_000);
 void ensureRunning().catch((e) =>
   diag(`eager ensureRunning failed: ${errorMessage(e)}`),
 );
-// Keep the daemon alive for the lifetime of the IINA process. Daemon's
-// idleTimeout is 30s, so anything well under that works; 10s gives plenty
-// of slack against a momentarily-blocked event loop.
-setInterval(() => void keepDaemonAlive(), 10_000);
 diag("global.ts entry loaded");

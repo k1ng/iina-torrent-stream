@@ -41,6 +41,10 @@ The `.iinaplgz` alone is **not** a complete installation: the matching companion
 3. Open `iina-torrent-stream.iinaplgz` with IINA and enable **Torrent Stream (k1ng)** under Settings → Plugins. Grant the requested filesystem, network, and alert permissions.
 4. Use Plugins → Torrent Stream (k1ng) → Open Magnet Link / Open Torrent File.
 
+**Resume a film or episode.** In **Plugin**, move to **Watch History ▸** under **Torrent Stream (k1ng)** and select a film or episode to resume it. The same list is also available in **Open Magnet Link…**. The list keeps the 50 most recently played films or episodes with their playback time. Choosing a series episode restores the surrounding playlist. Finished videos play again from the beginning.
+
+History starts with playback in this version. The plugin keeps the original magnet, torrent URL or local torrent path in its preferences so it can reopen the stream after the cache is cleared. Private links may contain tracker credentials. Resuming requires the original source and available peers.
+
 If macOS blocks a downloaded kit, inspect the files and use the normal macOS security approval flow. The installer does not bypass Gatekeeper. Plugin support must be available/enabled in your IINA build.
 
 ## Security and privacy boundaries
@@ -51,7 +55,7 @@ The API listens on `127.0.0.1` with a random 256-bit token stored in a mode-0600
 
 Torrent traffic contacts peers, trackers and DHT nodes, disclosing your public IP and torrent infohash. The original settings enable seeding and the torrent library may configure UPnP/NAT-PMP. Turning off “Keep seeding” does not promise zero uploads during downloading. The plugin adds public trackers to non-private torrents. No VPN binding or kill switch is provided.
 
-Opening the magnet dialog reads the clipboard to prefill a torrent-looking link. Local diagnostic logs can retain source URLs (including private tracker parameters), filenames and infohashes. The cache has no disk quota and normally persists while IINA runs, then is removed when the daemon exits. Media/subtitle parsing is also part of IINA/mpv's attack surface.
+Opening the magnet dialog reads the clipboard to prefill a torrent-looking link. Local diagnostic logs can retain source URLs (including private tracker parameters), filenames and infohashes. The daemon shares a 4 GiB disk budget across streams, including 64 MiB reserved for subtitle exports. It evicts the least recently used verified pieces and fetches them again on a backward seek. Below 8 GiB free, new streams are refused and active writes trigger shutdown and cache cleanup. After the last torrent window closes, its heartbeat stops and the daemon normally exits after about 30 seconds. Media/subtitle parsing is also part of IINA/mpv's attack surface.
 
 A source audit and vulnerability scan cannot certify the absence of malware in all transitive dependencies, build tools or future versions. This fork is a controlled snapshot, not a promise of permanent security.
 

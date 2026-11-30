@@ -1,12 +1,12 @@
 {
   "name": "iina-torrent-stream",
-  "version": "0.1.3-k1ng.1",
+  "version": "0.1.3-k1ng.2",
   "description": "Stream torrents directly into IINA with seeking and buffering support",
   "license": "MIT",
   "private": true,
   "scripts": {
     "build": "rm -rf dist && parcel build",
-    "test:plugin": "tsc src/plugin-logic.ts --module commonjs --target es2020 --outDir .test-dist && node --test tests/*.test.cjs"
+    "test:plugin": "tsc src/plugin-logic.ts src/history.ts --module commonjs --target es2020 --outDir .test-dist && node --test tests/*.test.cjs"
   },
   "devDependencies": {
     "iina-plugin-definition": "0.99.3",
