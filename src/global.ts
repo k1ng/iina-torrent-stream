@@ -10,10 +10,19 @@ import {
   ensureRunning,
   addTorrent,
   playURL,
+  streamURL,
   readDaemonState,
   getStatus,
 } from "./daemon";
 import type { TorrentStatus } from "./daemon";
+import {
+  entryId,
+  readHistory,
+  recordEntry,
+  validEntry,
+  type WatchEntry,
+} from "./history";
+import { fileBaseName } from "./torrent";
 import { diag, resetDiagLog } from "./log";
 import { errorMessage, onPluginQueue } from "./util";
 
@@ -24,6 +33,29 @@ const { menu, global, utils, file, standaloneWindow } = iina;
 // from the global entry (loaded once per IINA run) rather than from log.ts
 // (which is re-imported by every player window).
 resetDiagLog();
+
+// Only the global entry owns the list. Updates from independent players
+// merge here, so two windows never overwrite each other's preferences.
+let watchHistory = readHistory(iina.preferences.get("watchHistory"));
+global.onMessage("ts-bookmark", (entry) => {
+  if (!validEntry(entry)) return;
+  watchHistory = recordEntry(watchHistory, entry);
+  iina.preferences.set("watchHistory", JSON.stringify(watchHistory));
+  iina.preferences.sync();
+});
+
+function sendHistory(): void {
+  standaloneWindow.postMessage(
+    "watch-history",
+    watchHistory.map((e) => ({
+      id: entryId(e),
+      title: e.title,
+      position: e.position,
+      duration: e.duration,
+      updated: e.updated,
+    })),
+  );
+}
 
 // --- Progress window -------------------------------------------------------
 //
@@ -107,6 +139,11 @@ function registerHandlersFor(mode: "progress" | "magnet-input"): void {
       );
       onMagnetSubmit(typeof value === "string" ? value : "");
     });
+    standaloneWindow.onMessage("history-open", (id) => {
+      const entry = watchHistory.find((e) => entryId(e) === id);
+      if (entry && pendingMagnetResolve)
+        finishMagnetDialog({ source: entry.source, bookmark: entry });
+    });
     standaloneWindow.onMessage("magnet-cancel", () => {
       diag("magnet-cancel received");
       onMagnetCancel();
@@ -145,7 +182,7 @@ function switchWindowMode(mode: "progress" | "magnet-input"): void {
       hudWindow: false,
       title: "Open Magnet Link",
     });
-    standaloneWindow.setFrame(640, 170, null, null);
+    standaloneWindow.setFrame(640, 440, null, null);
     standaloneWindow.loadFile("magnet-input.html");
   }
   // loadFile clears all previously registered listeners; register fresh
@@ -204,9 +241,11 @@ function hideProgress(progressId: string): void {
     if (visibleProgressId) renderVisible();
   }
   if (activeSources.size === 0 && progressOpen) {
-    standaloneWindow.close();
+    if (windowMode === "progress") {
+      standaloneWindow.close();
+      windowMode = "none";
+    }
     progressOpen = false;
-    windowMode = "none";
     stopProgressPush();
   }
 }
@@ -344,6 +383,42 @@ async function resolveAndOpen(source: string): Promise<void> {
   // moment instead of closing the moment metadata arrives.
 }
 
+// Resolve the original source before opening a saved file. A series can
+// then start at the selected episode even when episode one has no peers.
+async function resumeBookmark(entry: WatchEntry): Promise<void> {
+  const progressId = newProgressId();
+  onPluginQueue(() => showProgress(progressId, entry.source));
+  try {
+    const port = await ensureRunning();
+    const info = await addTorrent(port, entry.source);
+    const target = info.files.find((f) => f.index === entry.fileIndex);
+    if (info.infohash !== entry.infohash || !target) {
+      throw new Error("This source no longer contains the saved video.");
+    }
+    const url = streamURL(
+      port,
+      info.infohash,
+      target.index,
+      fileBaseName(target.path),
+    );
+    onPluginQueue(() => {
+      startProgressPolling(progressId, port, info.infohash);
+      const playerId = global.createPlayerInstance({ enablePlugins: true });
+      global.postMessage(playerId, "ts-resume", {
+        entry,
+        port,
+        progressId,
+        url,
+      });
+    });
+  } catch (e) {
+    onPluginQueue(() => {
+      hideProgress(progressId);
+      utils.ask("Could not reopen this video: " + errorMessage(e));
+    });
+  }
+}
+
 // --- Magnet input dialog ----------------------------------------------------
 //
 // Replaces IINA's built-in utils.prompt for the "Open Magnet Link…" menu.
@@ -355,9 +430,10 @@ async function resolveAndOpen(source: string): Promise<void> {
 // Only one dialog can be in flight at a time (standaloneWindow is a
 // singleton). pendingMagnetResolve is non-null exactly while one is open.
 
-let pendingMagnetResolve: ((value: string | null) => void) | null = null;
+type MagnetChoice = { source: string; bookmark?: WatchEntry };
+let pendingMagnetResolve: ((value: MagnetChoice | null) => void) | null = null;
 
-function finishMagnetDialog(value: string | null): void {
+function finishMagnetDialog(value: MagnetChoice | null): void {
   if (!pendingMagnetResolve) {
     diag("finishMagnetDialog: no pending resolver, ignoring");
     return;
@@ -365,7 +441,7 @@ function finishMagnetDialog(value: string | null): void {
   const resolve = pendingMagnetResolve;
   pendingMagnetResolve = null;
   diag(
-    `finishMagnetDialog: resolving with ${value === null ? "<null>" : `value len=${value.length}`}`,
+    `finishMagnetDialog: resolving with ${value === null ? "<null>" : `source len=${value.source.length}`}`,
   );
   onPluginQueue(() => {
     standaloneWindow.close();
@@ -375,7 +451,7 @@ function finishMagnetDialog(value: string | null): void {
 }
 
 function onMagnetSubmit(value: string): void {
-  finishMagnetDialog(value.trim() || null);
+  finishMagnetDialog(value.trim() ? { source: value.trim() } : null);
 }
 
 function onMagnetCancel(): void {
@@ -404,6 +480,7 @@ async function onMagnetReady(): Promise<void> {
   // Only push prefill if a dialog is actually waiting — a stray "ready"
   // from a previously closed window would otherwise stomp on no one.
   if (!pendingMagnetResolve) return;
+  sendHistory();
   const prefill = await readClipboardTorrent();
   if (!prefill) return;
   // Re-check after the await: finishMagnetDialog may have run while
@@ -415,7 +492,7 @@ async function onMagnetReady(): Promise<void> {
 /** Opens the magnet-input dialog and resolves with the entered value, or
  * null if the user cancelled. Rejects no error path — the menu handler
  * just no-ops on null. */
-function showMagnetInputDialog(): Promise<string | null> {
+function showMagnetInputDialog(): Promise<MagnetChoice | null> {
   // If a previous dialog is somehow still pending, cancel it so this one
   // takes over cleanly. In practice this can't happen because the menu
   // item is the only entry point and clicks are serialised.
@@ -427,7 +504,9 @@ function showMagnetInputDialog(): Promise<string | null> {
   return new Promise((resolve) => {
     pendingMagnetResolve = resolve;
     onPluginQueue(() => {
+      const alreadyLoaded = windowMode === "magnet-input";
       switchWindowMode("magnet-input");
+      if (alreadyLoaded) sendHistory();
       standaloneWindow.open();
     });
   });
@@ -438,11 +517,9 @@ function showMagnetInputDialog(): Promise<string | null> {
 // return — so its result must be awaited.
 async function openMagnetLink(): Promise<void> {
   diag("menu: Open Magnet Link clicked");
-  const source = await showMagnetInputDialog();
-  diag(
-    `openMagnetLink: dialog resolved with ${source ? `source len=${source.length}` : "<null/empty>"}`,
-  );
-  if (source) await resolveAndOpen(source);
+  const choice = await showMagnetInputDialog();
+  if (choice?.bookmark) await resumeBookmark(choice.bookmark);
+  else if (choice) await resolveAndOpen(choice.source);
 }
 
 async function openTorrentFile(): Promise<void> {

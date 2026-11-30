@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "build": "rm -rf dist && parcel build",
-    "test:plugin": "tsc src/plugin-logic.ts --module commonjs --target es2020 --outDir .test-dist && node --test tests/*.test.cjs"
+    "test:plugin": "tsc src/plugin-logic.ts src/history.ts --module commonjs --target es2020 --outDir .test-dist && node --test tests/*.test.cjs"
   },
   "devDependencies": {
     "iina-plugin-definition": "0.99.3",

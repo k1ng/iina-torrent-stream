@@ -28,6 +28,12 @@ import {
   videoFiles,
   fileBaseName,
 } from "./torrent";
+import {
+  playbackIndex,
+  validEntry,
+  watchTitle,
+  type WatchEntry,
+} from "./history";
 import { opt } from "./options";
 import { diag } from "./log";
 import { redactDaemonToken } from "./plugin-logic";
@@ -60,6 +66,7 @@ interface ActiveTorrent {
   infohash: string;
   info: TorrentStatus;
   multiVideo: boolean;
+  source: string;
   /** File indexes for which warmNext has already been triggered this session.
    * The daemon also de-duplicates via mt.warmedHead, but tracking it on the
    * plugin side avoids the per-tick HTTP round-trip once a file has fired. */
@@ -67,7 +74,11 @@ interface ActiveTorrent {
 }
 
 let active: ActiveTorrent | null = null;
-let attaching = false;
+let attachmentVersion = 0;
+let fileLoaded = false;
+let lastCheckpoint = "";
+let resumePlaylistIndex: number | null = null;
+let pendingStart: { url: string; seconds: number } | null = null;
 let heartbeatTimer: string | null = null;
 let statusTimer: string | null = null;
 let progressTimer: string | null = null;
@@ -216,6 +227,7 @@ function startTracking(
   port: number,
   info: TorrentStatus,
   multiVideo: boolean,
+  source: string,
 ): void {
   clearTimers();
   active = {
@@ -223,6 +235,7 @@ function startTracking(
     infohash: info.infohash,
     info,
     multiVideo,
+    source,
     warmedAfter: new Set<number>(),
   };
   diag(`tracking started for ${info.name}`);
@@ -251,16 +264,87 @@ function startTracking(
     }
   }, STATUS_INTERVAL);
 
-  // Multi-video only: poll playback progress so we can ask the daemon to
-  // prewarm the next episode's head + tail once the current one is ~90 %
-  // played. Without this, switching playlist items always stalls in
-  // buffering — the next file's pieces have priority 0 until mpv opens it.
-  if (multiVideo) {
-    progressTimer = setInterval(
-      () => watchProgress(),
-      PROGRESS_POLL_INTERVAL_MS,
-    );
+  // Share a clock between durable bookmarks and next-episode prewarming.
+  onTrackedFileReady();
+  progressTimer = setInterval(() => {
+    saveCheckpoint();
+    if (multiVideo) watchProgress();
+  }, PROGRESS_POLL_INTERVAL_MS);
+}
+
+function currentIndex(): number | null {
+  if (!active || !fileLoaded) return null;
+  const path = mpv.getString("path") || "";
+  if (
+    active.multiVideo &&
+    !path.startsWith("http://127.0.0.1:" + active.port + "/stream/")
+  )
+    return null;
+  return playbackIndex(
+    path,
+    active.source,
+    active.port,
+    active.infohash,
+    active.info.primaryIndex,
+  );
+}
+
+function saveCheckpoint(): void {
+  const index = currentIndex();
+  if (!active || index === null) return;
+  const file = active.info.files[index];
+  const time = mpv.getNative<number | null>("time-pos");
+  const duration = mpv.getNumber("duration");
+  if (
+    !file ||
+    time === null ||
+    !Number.isFinite(time) ||
+    time < 0 ||
+    !(duration > 0) ||
+    !Number.isFinite(duration)
+  )
+    return;
+  const position = Math.min(duration, Math.floor(time));
+  const key = active.infohash + "/" + index + "/" + position;
+  if (key === lastCheckpoint) return;
+  lastCheckpoint = key;
+  const entry: WatchEntry = {
+    infohash: active.infohash,
+    fileIndex: index,
+    source: active.source,
+    title: watchTitle(file.path, active.info.name),
+    position,
+    duration,
+    updated: Date.now(),
+  };
+  global.postMessage("ts-bookmark", entry);
+}
+
+function onTrackedFileReady(): void {
+  const index = currentIndex();
+  if (!active || index === null) return;
+  if (resumePlaylistIndex === index) {
+    resumePlaylistIndex = null;
+    // A restored player opens the saved stream directly. Insert the other
+    // videos in torrent order without restarting the currently playing file.
+    if (active.multiVideo && mpv.getNumber("playlist-count") === 1) {
+      const videos = videoFiles(active.info);
+      for (const file of videos) {
+        if (file.index === index) continue;
+        const url = streamURL(
+          active.port,
+          active.infohash,
+          file.index,
+          fileBaseName(file.path),
+        );
+        mpv.command("loadfile", [url, "append"]);
+      }
+      // playlist-move inserts before the destination in the original list.
+      const at = videos.findIndex((file) => file.index === index);
+      if (at > 0) mpv.command("playlist-move", ["0", String(at + 1)]);
+    }
   }
+  saveCheckpoint();
 }
 
 /** One tick of the multi-video progress watcher. Reads mpv's current file
@@ -318,6 +402,9 @@ function watchProgress(): void {
 function stopTracking(): void {
   clearTimers();
   active = null;
+  attachmentVersion++;
+  lastCheckpoint = "";
+  resumePlaylistIndex = null;
 }
 
 /**
@@ -325,92 +412,85 @@ function stopTracking(): void {
  * "ts-attach" message (menu windows) or from the on_load hook (magnet opened
  * directly into a window).
  */
-async function attachTracking(port: number, infohash: string): Promise<void> {
-  if (active && active.infohash === infohash) return;
-  if (attaching) {
-    diag(`attachTracking: already attaching, ignoring ih=${infohash}`);
+async function attachTracking(
+  port: number,
+  infohash: string,
+  source: string,
+): Promise<void> {
+  const version = ++attachmentVersion;
+  diag(`attachTracking port=${port} ih=${infohash}`);
+  // Retry transient null responses with exponential backoff. getStatus
+  // swallows every HTTP/network error into null (see daemon.ts), so a
+  // single hiccup at this critical moment used to silently leave the
+  // window with no sidebar, no heartbeats, and no pause-mirroring for
+  // the rest of playback — and the daemon then idle-shut-down 30s
+  // later, mid-stream. The schedule (500ms × 2^attempt) recovers fast
+  // from a brief stall but still burns ~15s of total budget on a real
+  // outage before giving up.
+  let status: TorrentStatus | null = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (windowClosed || version !== attachmentVersion) {
+      diag("attachTracking: window closed during retry loop, aborting");
+      return;
+    }
+    status = await getStatus(port, infohash);
+    if (status) break;
+    const delay = ATTACH_RETRY_BASE_MS * Math.pow(2, attempt);
+    await new Promise<void>((r) => setTimeout(r, delay));
+  }
+  if (!status) {
+    diag("attachTracking: status unavailable after retries");
     return;
   }
-  attaching = true;
-  diag(`attachTracking port=${port} ih=${infohash}`);
-  try {
-    // Retry transient null responses with exponential backoff. getStatus
-    // swallows every HTTP/network error into null (see daemon.ts), so a
-    // single hiccup at this critical moment used to silently leave the
-    // window with no sidebar, no heartbeats, and no pause-mirroring for
-    // the rest of playback — and the daemon then idle-shut-down 30s
-    // later, mid-stream. The schedule (500ms × 2^attempt) recovers fast
-    // from a brief stall but still burns ~15s of total budget on a real
-    // outage before giving up.
-    let status: TorrentStatus | null = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (windowClosed) {
-        diag("attachTracking: window closed during retry loop, aborting");
-        return;
-      }
-      status = await getStatus(port, infohash);
-      if (status) break;
-      const delay = ATTACH_RETRY_BASE_MS * Math.pow(2, attempt);
-      await new Promise<void>((r) => setTimeout(r, delay));
-    }
-    if (!status) {
-      diag("attachTracking: status unavailable after retries");
-      return;
-    }
-    if (windowClosed) {
-      diag("attachTracking: window closed after status fetched, aborting");
-      return;
-    }
-    const finalStatus = status;
-    const videos = videoFiles(finalStatus);
-    const multiVideo = videos.length > 1;
-
-    // Pre-warm subtitle files in the daemon so their pieces are downloaded
-    // and anacrolix renames "<file>.part" → "<file>" on disk. IINA's
-    // core.subtitle.loadTrack rejects HTTP URLs ("Unsupported external
-    // subtitles"); pointing it at the daemon's already-on-disk torrent cache
-    // file is what works. A multi-video torrent is opened as a .m3u playlist
-    // so IINA owns subtitle attachment there — only single-file torrents
-    // attach sibling subtitle files here.
-    let localSubtitlePaths: string[] = [];
-    if (!multiVideo) {
-      const subs = subtitleFiles(finalStatus);
-      if (subs.length > 0) {
-        diag(`prewarming ${subs.length} subtitle file(s)`);
-        const results = await Promise.all(
-          subs.map(async (sub) => {
-            const path = await prewarmFile(port, infohash, sub.index);
-            if (!path) console.warn(`could not prewarm subtitle ${sub.path}`);
-            return path;
-          }),
-        );
-        localSubtitlePaths = results.filter((p): p is string => p !== null);
-      }
-    }
-
-    onPluginQueue(() => {
-      if (windowClosed) {
-        // window-will-close fired while we were awaiting getStatus. Don't
-        // schedule timers — there's no window-will-close left to clear them.
-        diag("attachTracking: window already closed, skipping startTracking");
-        return;
-      }
-      startTracking(port, finalStatus, multiVideo);
-      if (opt.autoShowSidebar) showSidebar();
-      if (sidebarReady) sidebar.postMessage("status", finalStatus);
-      for (const subPath of localSubtitlePaths) {
-        try {
-          core.subtitle.loadTrack(subPath);
-        } catch (e) {
-          console.warn(
-            `could not attach subtitle ${subPath}: ${errorMessage(e)}`,
-          );
-        }
-      }
-    });
-  } finally {
-    attaching = false;
+  if (windowClosed || version !== attachmentVersion) {
+    diag("attachTracking: window closed after status fetched, aborting");
+    return;
   }
+  const finalStatus = status;
+  const videos = videoFiles(finalStatus);
+  const multiVideo = videos.length > 1;
+
+  // Pre-warm subtitle files in the daemon so their pieces are downloaded
+  // and anacrolix renames "<file>.part" → "<file>" on disk. IINA's
+  // core.subtitle.loadTrack rejects HTTP URLs ("Unsupported external
+  // subtitles"); pointing it at the daemon's already-on-disk torrent cache
+  // file is what works. A multi-video torrent is opened as a .m3u playlist
+  // so IINA owns subtitle attachment there — only single-file torrents
+  // attach sibling subtitle files here.
+  onPluginQueue(() => {
+    if (windowClosed || version !== attachmentVersion) return;
+    startTracking(port, finalStatus, multiVideo, source);
+    if (opt.autoShowSidebar) showSidebar();
+    if (sidebarReady) sidebar.postMessage("status", finalStatus);
+  });
+  let localSubtitlePaths: string[] = [];
+  if (!multiVideo) {
+    const subs = subtitleFiles(finalStatus);
+    if (subs.length > 0) {
+      diag(`prewarming ${subs.length} subtitle file(s)`);
+      const results = await Promise.all(
+        subs.map(async (sub) => {
+          const path = await prewarmFile(port, infohash, sub.index);
+          if (!path) console.warn(`could not prewarm subtitle ${sub.path}`);
+          return path;
+        }),
+      );
+      localSubtitlePaths = results.filter((p): p is string => p !== null);
+    }
+  }
+
+  onPluginQueue(() => {
+    if (windowClosed || version !== attachmentVersion) return;
+    for (const subPath of localSubtitlePaths) {
+      try {
+        core.subtitle.loadTrack(subPath);
+      } catch (e) {
+        console.warn(
+          `could not attach subtitle ${subPath}: ${errorMessage(e)}`,
+        );
+      }
+    }
+  });
 }
 
 // --- Load-time registrations (must all run; no window-dependent calls here) ---
@@ -477,6 +557,7 @@ function startFirstFramePoller(source: string, progressId: string): void {
 }
 
 mpv.addHook("on_load", 10, (next) => {
+  fileLoaded = false;
   const source = mpv.getString("stream-open-filename");
   diag(`on_load: ${redactDaemonToken(source)}`);
 
@@ -487,11 +568,19 @@ mpv.addHook("on_load", 10, (next) => {
   // window even when no torrent was involved.
   if (isTorrentSource(source) || DAEMON_URL_RE.test(source)) {
     applyTorrentMpvBuffers();
-  } else if (active) {
+  } else {
     stopTracking();
   }
 
-  if (isTorrentSource(source)) {
+  if (pendingStart) {
+    if (source === pendingStart.url) {
+      mpv.set("file-local-options/start", String(pendingStart.seconds));
+    }
+    pendingStart = null;
+  }
+
+  if (isTorrentSource(source) && !DAEMON_URL_RE.test(source)) {
+    stopTracking();
     const state = readDaemonState();
     if (state) {
       const progressId = newProgressId();
@@ -524,8 +613,13 @@ async function attachAfterResolve(
   progressId: string,
 ): Promise<void> {
   try {
-    const info = await addTorrent(port, source, () => windowClosed);
-    if (windowClosed) {
+    const version = attachmentVersion;
+    const info = await addTorrent(
+      port,
+      source,
+      () => windowClosed || version !== attachmentVersion,
+    );
+    if (windowClosed || version !== attachmentVersion) {
       diag(
         "attachAfterResolve: window closed during addTorrent, skipping attach",
       );
@@ -537,7 +631,7 @@ async function attachAfterResolve(
       port,
       infohash: info.infohash,
     });
-    void attachTracking(port, info.infohash);
+    void attachTracking(port, info.infohash, source);
   } catch (e) {
     const message = errorMessage(e);
     diag(`attachAfterResolve ERROR: ${message}`);
@@ -547,6 +641,20 @@ async function attachAfterResolve(
     }
   }
 }
+
+// Register the bookmark before opening the stream, so even an immediately
+// cached file receives its file-local start time in on_load.
+global.onMessage("ts-resume", ({ entry, port, progressId, url }) => {
+  if (!validEntry(entry)) return;
+  pendingStart = {
+    url,
+    seconds: entry.duration - entry.position <= 2 ? 0 : entry.position,
+  };
+  resumePlaylistIndex = entry.fileIndex;
+  startFirstFramePoller(entry.source, progressId);
+  void attachTracking(port, entry.infohash, entry.source);
+  core.open(url);
+});
 
 // Receive the torrent assignment from the global entry (menu-opened windows).
 // The global entry owns the progress HUD for this source; we are the only
@@ -558,7 +666,8 @@ global.onMessage("ts-attach", (data) => {
   if (
     data &&
     typeof data.port === "number" &&
-    typeof data.infohash === "string"
+    typeof data.infohash === "string" &&
+    typeof data.source === "string"
   ) {
     if (
       typeof data.source === "string" &&
@@ -568,14 +677,21 @@ global.onMessage("ts-attach", (data) => {
     ) {
       startFirstFramePoller(data.source, data.progressId);
     }
-    void attachTracking(data.port, data.infohash);
+    void attachTracking(data.port, data.infohash, data.source);
   }
+});
+
+mpv.addHook("on_unload", 10, (next) => {
+  saveCheckpoint();
+  fileLoaded = false;
+  next?.();
 });
 
 event.on("iina.window-will-close", () => {
   // Stop heart-beating and polling the daemon. Once every window has closed the
   // daemon receives no more activity, idles out, and purges its disk cache —
   // see the daemon's lifecycle.monitor. No explicit "release" call is needed.
+  saveCheckpoint();
   windowClosed = true;
   stopTracking();
   // If the window is closed before playback ever started (user gave up while
@@ -589,6 +705,8 @@ event.on("iina.window-will-close", () => {
 // re-tune for the new file's bitrate (could differ between episodes —
 // different encoders/qualities). For a single file it fires once.
 event.on("iina.file-loaded", () => {
+  fileLoaded = true;
+  onTrackedFileReady();
   autoTuneApplied = false;
   autoTuneDemuxerBuffer();
 });
@@ -600,6 +718,7 @@ event.on("mpv.pause.changed", () => {
   if (!active) return;
   const paused = mpv.getFlag("pause");
   if (paused) {
+    saveCheckpoint();
     void pauseTorrent(active.port, active.infohash);
   } else {
     void resumeTorrent(active.port, active.infohash);

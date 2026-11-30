@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -17,7 +17,8 @@
         height: 100%;
       }
       body {
-        font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
         font-size: 13px;
         user-select: none;
         -webkit-user-select: none;
@@ -103,6 +104,65 @@
       button.primary.dim {
         background: rgba(52, 120, 246, 0.4);
       }
+      section {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        margin-top: 5px;
+        border-top: 1px solid rgba(127, 127, 127, 0.3);
+      }
+      h2 {
+        font-size: 14px;
+        margin: 14px 0 8px;
+      }
+      #empty {
+        color: inherit;
+        opacity: 0.75;
+        margin: 6px 0;
+      }
+      #history {
+        overflow-y: auto;
+        list-style: none;
+        margin: 0 -4px;
+        padding: 3px 4px;
+      }
+      #history li + li {
+        border-top: 1px solid rgba(127, 127, 127, 0.18);
+      }
+      .entry {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        width: 100%;
+        padding: 9px 8px;
+        border: 0;
+        background: transparent;
+        text-align: start;
+      }
+      .entry:focus-visible {
+        outline: 2px solid #3478f6;
+        outline-offset: -2px;
+      }
+      .details {
+        min-width: 0;
+      }
+      .title {
+        display: block;
+        font-size: 13px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .meta {
+        display: block;
+        margin-top: 4px;
+        opacity: 0.75;
+        font-variant-numeric: tabular-nums;
+      }
+      .action {
+        flex-shrink: 0;
+        font-weight: 500;
+      }
     </style>
   </head>
   <body>
@@ -113,6 +173,11 @@
         <button id="cancel">Cancel</button>
         <button id="open" class="primary">Open</button>
       </div>
+      <section aria-labelledby="history-heading">
+        <h2 id="history-heading">Watch history</h2>
+        <p id="empty" hidden>Films and episodes you play will appear here.</p>
+        <ul id="history"></ul>
+      </section>
     </div>
 
     <script>
@@ -155,7 +220,10 @@
         if (e.key === "Enter") {
           e.preventDefault();
           submit();
-        } else if (e.key === "Escape") {
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
           e.preventDefault();
           cancel();
         }
@@ -163,12 +231,68 @@
       openBtn.addEventListener("click", submit);
       cancelBtn.addEventListener("click", cancel);
 
+      const historyList = document.getElementById("history");
+      function clock(seconds) {
+        const s = Math.floor(seconds);
+        const minutes = Math.floor(s / 60);
+        const mm = minutes % 60;
+        const ss = String(s % 60).padStart(2, "0");
+        return minutes >= 60
+          ? Math.floor(minutes / 60) +
+              ":" +
+              String(mm).padStart(2, "0") +
+              ":" +
+              ss
+          : mm + ":" + ss;
+      }
+      function span(className, text) {
+        const el = document.createElement("span");
+        el.className = className;
+        el.textContent = text;
+        return el;
+      }
+      iina.onMessage("watch-history", (entries) => {
+        historyList.textContent = "";
+        document.getElementById("empty").hidden = entries.length > 0;
+        for (const entry of entries) {
+          const item = document.createElement("li");
+          const button = document.createElement("button");
+          button.className = "entry";
+          const details = span("details", "");
+          const date = new Date(entry.updated).toLocaleDateString(undefined, {
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+          });
+          const completed = entry.duration - entry.position <= 2;
+          const progress = completed
+            ? "Finished"
+            : clock(entry.position) + " / " + clock(entry.duration);
+          details.append(
+            span("title", entry.title),
+            span("meta", progress + " · " + date),
+          );
+          button.append(
+            details,
+            span(
+              "action",
+              completed ? "Play again" : entry.position > 0 ? "Resume" : "Play",
+            ),
+          );
+          button.addEventListener("click", () =>
+            iina.postMessage("history-open", entry.id),
+          );
+          item.appendChild(button);
+          historyList.appendChild(item);
+        }
+      });
+
       // The plugin reads the clipboard on its side (utils.exec pbpaste) and
       // pushes the result via "prefill" when it looks like a torrent link.
       // Webview clipboard access is denied by IINA's WKWebView, so the round
       // trip is the only practical way.
       iina.onMessage("prefill", (text) => {
-        if (typeof text === "string" && text.length > 0) {
+        if (typeof text === "string" && text.length > 0 && !input.value) {
           input.value = text;
           input.select();
           refreshHint();

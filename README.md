@@ -41,6 +41,10 @@ The `.iinaplgz` alone is **not** a complete installation: the matching companion
 3. Open `iina-torrent-stream.iinaplgz` with IINA and enable **Torrent Stream (k1ng)** under Settings → Plugins. Grant the requested filesystem, network, and alert permissions.
 4. Use Plugins → Torrent Stream (k1ng) → Open Magnet Link / Open Torrent File.
 
+**Resume a film or episode.** Open **Plugins → Torrent Stream (k1ng) → Open Magnet Link…** and choose a title under **Watch history**. The list keeps the 50 most recently played films or episodes with their playback time. Choosing a series episode restores the surrounding playlist. Finished videos play again from the beginning.
+
+History starts with playback in this version. The plugin keeps the original magnet, torrent URL or local torrent path in its preferences so it can reopen the stream after the cache is cleared. Private links may contain tracker credentials. Resuming requires the original source and available peers.
+
 If macOS blocks a downloaded kit, inspect the files and use the normal macOS security approval flow. The installer does not bypass Gatekeeper. Plugin support must be available/enabled in your IINA build.
 
 ## Security and privacy boundaries
